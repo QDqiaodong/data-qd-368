@@ -29,6 +29,138 @@ PATCH_TMP_FILE = '.patch.json.tmp'
 PATCH_FORMAT = 1
 PATCH_MANIFEST_LIMIT = 256 * 1024
 
+# Rectangular cutout (POST /cutout) protocol limits.
+CUTOUT_MAX_BODY = 32 * 1024
+CUTOUT_MAX_CELLS = 256
+CUTOUT_MAX_SIDE = 256
+CUTOUT_MAX_PIXELS = 8 * 1024 * 1024
+CUTOUT_CHUNK = 64 * 1024
+_PGM_SPACE = frozenset((9, 10, 11, 12, 13, 32))
+
+
+class CutoutError(Exception):
+    """A malformed cutout request; every rejection answers HTTP 422."""
+
+    def __init__(self, message, close=False):
+        super().__init__(message)
+        self.status = 422
+        self.message = message
+        # The request body could not be consumed, so the connection must close.
+        self.close = close
+
+
+def parse_pgm_pixels(data, side):
+    """Return a zero-copy memoryview of a valid P5/255 ``side`` square tile.
+
+    The header accepts ASCII whitespace and whole-line ``#`` comments between
+    fields.  The maximum gray value must be followed by exactly one LF and then
+    exactly ``side * side`` raw pixel bytes, so bytes such as 0x23 and 0x0A
+    inside the pixel region stay ordinary gray values.  Returns None for any
+    tile that is missing pixels or is otherwise not a usable PGM.
+    """
+    if not isinstance(data, bytes) or len(data) < 4 or data[0:2] != b'P5':
+        return None
+    size = len(data)
+    pos = 2
+    if data[pos] not in _PGM_SPACE:
+        return None
+    numbers = []
+    while len(numbers) < 3:
+        while pos < size and data[pos] in _PGM_SPACE:
+            pos += 1
+        if pos >= size:
+            return None
+        if data[pos] == ord('#'):
+            # A comment runs to the end of its line.
+            while pos < size and data[pos] != ord('\n'):
+                pos += 1
+            if pos >= size:
+                return None
+            continue
+        start = pos
+        while pos < size and data[pos] not in _PGM_SPACE and data[pos] != ord('#'):
+            pos += 1
+        token = data[start:pos]
+        if len(token) > 6 or not token.isdigit():
+            return None
+        numbers.append(int(token))
+    width, height, maxval = numbers
+    if width != side or height != side or maxval != 255:
+        return None
+    if pos >= size or data[pos] != ord('\n'):
+        return None
+    pixel_start = pos + 1
+    if size - pixel_start != width * height:
+        return None
+    return memoryview(data)[pixel_start:]
+
+
+def validate_cutout_request(request):
+    """Normalize a parsed /cutout JSON body into (side, cells, box).
+
+    ``cells`` keeps the request's preference order per cell.  Raises
+    CutoutError (422) for anything that is not a well-formed request, including
+    cells the rectangle never intersects.
+    """
+    if type(request) is not dict or set(request) != {'side', 'cells', 'box'}:
+        raise CutoutError('cutout body must be {side, cells, box}')
+    side = request['side']
+    if type(side) is not int or not 1 <= side <= CUTOUT_MAX_SIDE:
+        raise CutoutError('side must be an integer from 1 to 256')
+    raw_cells = request['cells']
+    if type(raw_cells) is not list or not raw_cells:
+        raise CutoutError('cells must be a non-empty rectangular 2D array')
+    columns = None
+    cells = []
+    total = 0
+    for row in raw_cells:
+        if type(row) is not list or not row:
+            raise CutoutError('cells must be a non-empty rectangular 2D array')
+        if columns is None:
+            columns = len(row)
+        elif len(row) != columns:
+            raise CutoutError('cells rows must have equal length')
+        normalized_row = []
+        for cell in row:
+            if type(cell) is not list or not 0 <= len(cell) <= 2:
+                raise CutoutError('each cell holds 0 to 2 tile coordinates')
+            coords = []
+            for coord in cell:
+                if type(coord) is not str or not KEY.fullmatch(coord):
+                    raise CutoutError('invalid tile coordinate in cell')
+                coords.append(coord)
+            normalized_row.append(coords)
+            total += 1
+            if total > CUTOUT_MAX_CELLS:
+                raise CutoutError('a cutout covers at most 256 cells')
+        cells.append(normalized_row)
+    box = request['box']
+    if type(box) is not list or len(box) != 4 \
+            or any(type(value) is not int for value in box):
+        raise CutoutError('box must be [left, top, width, height] integers')
+    left, top, width, height = box
+    if left < 0 or top < 0 or width <= 0 or height <= 0:
+        raise CutoutError('box must have a positive size and non-negative origin')
+    if left + width > columns * side or top + height > len(cells) * side:
+        raise CutoutError('box lies outside the cell grid')
+    if width * height > CUTOUT_MAX_PIXELS:
+        raise CutoutError('cutout rectangle exceeds 8 MiB of pixels')
+    return side, cells, (left, top, width, height)
+
+
+def cutout_segments(pixels, side, box):
+    """Yield (pixel memoryview, offset, span) pieces in output row order."""
+    left, top, width, height = box
+    for out_y in range(height):
+        row, tile_y = divmod(top + out_y, side)
+        out_x = 0
+        while out_x < width:
+            col, tile_x = divmod(left + out_x, side)
+            span = min(side - tile_x, width - out_x)
+            tile_pixels = pixels[(row, col)]
+            yield tile_pixels, tile_y * side + tile_x, span
+            out_x += span
+
 # A candidate is read without holding the publication lock.  read_pack() still
 # has its historical two-argument shape; the content store used to share tile
 # bytes between live generations is supplied through this thread-local so the
@@ -681,6 +813,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/patch/'):
             self.handle_patch_post(path, endpoint.query)
             return
+        if path == '/cutout':
+            self.handle_cutout(endpoint.query)
+            return
         if endpoint.path not in ('/activate', '/rollback'):
             self.text(404, 'unknown endpoint')
             return
@@ -707,6 +842,119 @@ class Handler(BaseHTTPRequestHandler):
             return
         headers = {'X-Tile-View': outcome.view} if outcome.status == 200 and outcome.view else None
         self.text(outcome.status, outcome.body, headers)
+
+    # ------------------------------------------------------------- cutout
+    def handle_cutout(self, query):
+        if query:
+            self.text(422, 'cutout does not accept query parameters')
+            return
+        if self.headers.get('Transfer-Encoding'):
+            self.close_connection = True
+            self.text(422, 'chunked bodies are not supported')
+            return
+        declared = self.headers.get('Content-Length')
+        if declared is None or not re.fullmatch(r'[0-9]+', declared):
+            self.close_connection = True
+            self.text(422, 'Content-Length is required')
+            return
+        length = int(declared)
+        if not 1 <= length <= CUTOUT_MAX_BODY:
+            self.text(422, 'cutout body must be 1 to 32 KiB')
+            return
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise CutoutError('truncated cutout body', close=True)
+            try:
+                request = json.loads(raw)
+            except (ValueError, UnicodeError, RecursionError) as exc:
+                raise CutoutError('invalid cutout JSON') from exc
+            side, cells, box = validate_cutout_request(request)
+            left, top, width, height = box
+
+            # Acquire one immutable view for the whole delivery.  The pack
+            # stays reachable even if an activation swaps the publication
+            # while the response body is still being streamed.
+            with self.server.origin.lock:
+                view = self.server.origin.active
+                pack = view.pack
+
+            selected = {}
+            rows = len(cells)
+            columns = len(cells[0])
+            row_lo = top // side
+            row_hi = (top + height - 1) // side
+            col_lo = left // side
+            col_hi = (left + width - 1) // side
+            for row in range(rows):
+                if not row_lo <= row <= row_hi:
+                    continue
+                for col in range(columns):
+                    if not col_lo <= col <= col_hi:
+                        continue
+                    entry = None
+                    for key in cells[row][col]:
+                        candidate = pack.tiles.get(key)
+                        if candidate is None:
+                            continue
+                        pixel_view = parse_pgm_pixels(candidate[1], side)
+                        if pixel_view is not None:
+                            entry = pixel_view
+                            break
+                    if entry is None:
+                        raise CutoutError(
+                            f'no usable tile for intersecting cell {col}/{row}')
+                    selected[(row, col)] = entry
+
+            header = f'P5\n{width} {height}\n255\n'.encode('ascii')
+            # First pass: determine the complete-body digest without keeping
+            # any output pixels in memory, so the headers can carry the exact
+            # length and ETag before the second pass streams the body.
+            hasher = hashlib.sha256()
+            hasher.update(header)
+            pixel_count = 0
+            for pixels, offset, span in cutout_segments(selected, side, box):
+                hasher.update(pixels[offset:offset + span])
+                pixel_count += span
+
+            body_length = len(header) + pixel_count
+            self.send_response(200)
+            self.send_header('Content-Length', str(body_length))
+            self.send_header('Content-Type', 'image/x-portable-graymap')
+            self.send_header('ETag', f'"{hasher.hexdigest()}"')
+            self.send_header('X-Tile-View', view.ident)
+            self.end_headers()
+
+            # Second pass: stream fixed-size chunks straight from the verified
+            # tile bytes; no full rectangle is ever materialized.
+            self.wfile.write(header)
+            chunk = bytearray(CUTOUT_CHUNK)
+            filled = 0
+            for pixels, offset, span in cutout_segments(selected, side, box):
+                remaining = span
+                while remaining:
+                    take = min(remaining, CUTOUT_CHUNK - filled)
+                    chunk[filled:filled + take] = pixels[offset:offset + take]
+                    filled += take
+                    offset += take
+                    remaining -= take
+                    if filled == CUTOUT_CHUNK:
+                        self.wfile.write(chunk)
+                        filled = 0
+            if filled:
+                self.wfile.write(chunk[:filled])
+        except CutoutError as exc:
+            if exc.close:
+                self.close_connection = True
+            try:
+                self.text(exc.status, exc.message)
+            except OSError:
+                self.close_connection = True
+        except OSError as exc:
+            # A client pausing or abandoning the body is a transport failure,
+            # not a malformed request; never emit a second response.
+            self.close_connection = True
+            self.log_error('cutout stream failure: %r', exc)
 
     # ------------------------------------------------------------ revisions
     def do_PUT(self):

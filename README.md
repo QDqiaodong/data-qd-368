@@ -10,6 +10,15 @@ Every successful activation or rollback publishes a fresh view identifier in `X-
 
 Source packs are read outside the publication lock, so other legal activations and rollbacks complete while a candidate read is still running. A candidate whose read began before a successful switch and has not committed yet is refused with 409 when it finishes, even if the version name has returned to the request's `expected`; it can be activated again afterwards.
 
+## Rectangular cutouts
+
+`POST /cutout` (no query string) accepts a JSON body with a `Content-Length` of 1–32768 bytes. `side` is the edge length of every grid cell, an integer from 1 to 256. `cells` is a non-empty rectangular 2-D array of at most 256 cells; every cell is a list of 0–2 pack coordinates in `x/y` syntax, ordered preferred tile first and fallback tile second. `box` is `[left, top, width, height]` in integer pixels from the grid's top-left corner: the origin is non-negative, the size is positive, the rectangle lies inside the grid, and `width * height` never exceeds 8 MiB. Even cells the rectangle never touches must still be well formed.
+
+A tile is usable only when it exists in the view the cutout acquired, is a binary PGM (P5) whose width and height both equal `side` and whose maximum gray value is 255. Header fields may be separated by any ASCII whitespace and by whole-line `#` comments; the maximum gray value must be followed by exactly one LF and then the complete raw pixel region, so pixel bytes such as `0x23` and `0x0A` stay ordinary gray values. A tile whose digest is valid but whose pixels are missing fails this check and activates its fallback. Each intersecting cell takes the first usable of its coordinates; a malformed request, or an intersecting cell with no usable tile, answers 422 before any success response is written. Unintersected cells never require a tile.
+
+A successful response is `200` with `Content-Type: image/x-portable-graymap`, a `P5\n<width> <height>\n255\n` header followed by row-major pixels, an exact `Content-Length`, an `ETag` of the quoted lowercase SHA-256 of the complete body, and `X-Tile-View` naming the view used. The response is streamed from the verified tile bytes in fixed-size chunks with no full rectangle buffered, so pausing the body read does not block legal `/activate` calls: the cutout keeps delivering the view it acquired, while new requests see the current pack.
+
+
 ## Revision patches
 
 A cartographer may only repair a few coordinates of a published pack. `server(root, version, patch_dir=DIR)` (or `python3 -B tile_origin.py ROOT VERSION --patch-dir DIR`) enables a persistent revision slot in `DIR`. The directory holds one atomic `patch.json` state file plus one `patch_<x>_<y>.bin` replacement file per coordinate; the revision survives a process kill and restart from the original pack root plus that directory.
