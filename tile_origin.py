@@ -1,5 +1,6 @@
 """Serve immutable map tile generations through a live HTTP origin."""
 import argparse
+import base64
 from dataclasses import dataclass
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -57,6 +58,15 @@ INTAKE_IDLE_SECONDS = 6.0
 INTAKE_CUTOUT_SLOTS = 2
 INTAKE_WORKERS = 10
 INTAKE_READ_CHUNK = 65536
+
+# Sync journal (GET /sync?from=VIEW) catch-up protocol.
+JOURNAL_STATE_FILE = 'journal-state.json'
+JOURNAL_BLOB_DIR = 'blobs'
+JOURNAL_TMP_DIR = 'tmp'
+JOURNAL_FORMAT = 1
+# Only the two newest transitions stay claimable; the base snapshot is the
+# full pack at the start of the oldest retained transition.
+JOURNAL_MAX_TRANSITIONS = 2
 
 
 class CutoutError(Exception):
@@ -391,23 +401,36 @@ def read_pack(root, version):
 
 
 class Origin:
-    def __init__(self, root, version, before_read=None, initial_pack=None):
+    def __init__(self, root, version, before_read=None, initial_pack=None,
+                 initial_view_id=None):
         self.root = root
         self.content = Content()
         self.before_read = before_read or (lambda *_: None)
         self.lock = Lock()
         self.used_views = set()
+        # Optional SyncJournal; when set, every successful publication appends
+        # a durable view-to-view transition through it.
+        self.journal = None
         if initial_pack is not None:
             # Recovery takeover: the package is the verified bytes selected
-            # from the archive; publication still mints a brand-new view id.
+            # from the archive (or reconstructed from the sync journal);
+            # publication normally mints a brand-new view id, while journal
+            # recovery passes the persisted identifier so cursors survive.
             initial = initial_pack
         else:
             initial = self._load(version)
-        self.active = View(new_view_id(self.used_views), initial)
+        view_ident = initial_view_id or new_view_id(self.used_views)
+        self.used_views.add(view_ident)
+        self.active = View(view_ident, initial)
         self.previous = None
         self.withdrawn = None
         self.rollback_available = False
         self.epoch = 0
+
+    def _record_journal(self, old_view, new_view):
+        journal = self.journal
+        if journal is not None:
+            journal.record_transition(old_view, new_view)
 
     def _load(self, version):
         self.before_read(version)
@@ -458,6 +481,9 @@ class Origin:
         self._prune()
         if stale:
             return Outcome(409, 'generation changed')
+        # Durable journal commit before the success receipt is returned: a
+        # receipted publication is always recoverable with its exact view id.
+        self._record_journal(previous, view)
         return Outcome(200, proposed.version, view.ident)
 
     def rollback(self, expected, key):
@@ -477,6 +503,7 @@ class Origin:
             self.rollback_available = False
             self.epoch += 1
         self._prune()
+        self._record_journal(withdrawn, view)
         return Outcome(200, restored.version, view.ident)
 
     def current_view(self):
@@ -516,6 +543,7 @@ class Origin:
             self.rollback_available = True
             self.epoch += 1
         self._prune()
+        self._record_journal(current, view)
         return Outcome(200, name, view.ident)
 
     def resolve(self, key, requested):
@@ -1119,6 +1147,530 @@ class ArchiveStore:
                 return None
             tiles[key] = digest, data
         return Pack(record['version'], MappingProxyType(tiles))
+
+
+def coord_sort_key(key):
+    """Numeric ``x/y`` ordering for deterministic change-object keys."""
+    x, y = key.split('/')
+    return int(x), int(y)
+
+
+def diff_byte_runs(old, new):
+    """Group contiguous differing byte positions into ``(offset, bytes)`` runs.
+
+    Both buffers must have the same length.  A tile that changes one
+    contiguous 4 KiB region yields exactly one 4 KiB run regardless of the
+    region's alignment to filesystem blocks.
+    """
+    runs = []
+    n = len(old)
+    i = 0
+    while i < n:
+        if old[i] == new[i]:
+            i += 1
+            continue
+        start = i
+        while i < n and old[i] != new[i]:
+            i += 1
+        runs.append((start, bytes(new[start:i])))
+    return runs
+
+
+class SyncJournal:
+    """Crash-safe journal of view-to-view transitions behind ``GET /sync``.
+
+    Disk layout (all inside ``journal_dir``)::
+
+        journal-state.json   # atomic commit point: base manifest + <=2 transitions
+        blobs/<sha256>       # full tile bytes: base snapshot tiles and full changes
+        tmp/                 # staging files (always cleaned on open)
+
+    Each transition records the exact coordinate diff between its endpoint
+    packs.  Modified equal-length tiles are stored as compact forward
+    byte-run deltas embedded in the state; tiles whose diff is not compact
+    (added coordinates, length changes, fully rewritten tiles) are stored as
+    content-addressed full blobs.  The state replace commits the new current
+    view identity together with the new transition and the rotated base in
+    one atomic step, so after ``SIGKILL`` and reopen the recovered map, view
+    identifiers and catch-up history always describe one complete result.
+
+    The journal keeps the two newest transitions.  Its base snapshot is the
+    full pack at the ``from`` view of the oldest retained transition, which
+    lets every retained change be reconstructed and every current tile be
+    served after the original source root has been moved away.
+    """
+
+    def __init__(self, directory):
+        self.dir = Path(directory)
+        self.blob_dir = self.dir / JOURNAL_BLOB_DIR
+        self.tmp_dir = self.dir / JOURNAL_TMP_DIR
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.blob_dir.mkdir(parents=True, exist_ok=True)
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.dir / JOURNAL_STATE_FILE
+        self.lock = Lock()
+        # A journal without a committed state is bootstrapped from root/version
+        # by the server; an existing state is the sole recovery source.
+        self.fresh = not self.state_path.is_file()
+        if self.fresh:
+            self.state = {
+                'format': JOURNAL_FORMAT, 'next_seq': 0,
+                'current': None, 'base': None, 'transitions': [],
+            }
+            # No committed state means every blob left behind by a bootstrap
+            # killed before its state replace is unreferenced garbage.
+            self._clean_staging()
+            try:
+                for path in self.blob_dir.iterdir():
+                    if path.is_file() or path.is_symlink():
+                        path.unlink()
+            except FileNotFoundError:
+                pass
+        else:
+            self.state = self._load_state()
+            self._clean_staging()
+            self._garbage_collect(self.state)
+
+    # ------------------------------------------------------------ persistence
+    @staticmethod
+    def _fsync_dir(path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _valid_endpoint(value):
+        return (type(value) is dict
+                and type(value.get('seq')) is int and value['seq'] >= 0
+                and type(value.get('view')) is str and bool(VIEW.fullmatch(value['view']))
+                and type(value.get('version')) is str
+                and bool(NAME.fullmatch(value['version'])))
+
+    @staticmethod
+    def _valid_base(value):
+        if type(value) is not dict \
+                or type(value.get('view')) is not str \
+                or not VIEW.fullmatch(value['view']) \
+                or type(value.get('version')) is not str \
+                or not NAME.fullmatch(value['version']):
+            return False
+        tiles = value.get('tiles')
+        if type(tiles) is not dict or not 1 <= len(tiles) <= 256:
+            return False
+        for key, digest in tiles.items():
+            if type(key) is not str or not KEY.fullmatch(key) \
+                    or type(digest) is not str \
+                    or not re.fullmatch(r'[a-f0-9]{64}', digest):
+                return False
+        return True
+
+    def _validate_change(self, change):
+        if change is None:
+            return
+        if type(change) is not dict \
+                or change.get('kind') not in ('delta', 'full'):
+            raise PackageError('invalid journal change encoding')
+        digest = change.get('digest')
+        size = change.get('size')
+        if type(digest) is not str or not re.fullmatch(r'[a-f0-9]{64}', digest):
+            raise PackageError('invalid journal change digest')
+        if type(size) is not int or not 1 <= size <= MAX_TILE:
+            raise PackageError('invalid journal change size')
+        if change['kind'] == 'full':
+            return
+        runs = change.get('runs')
+        if type(runs) is not list:
+            raise PackageError('invalid journal delta runs')
+        for run in runs:
+            if type(run) is not list or len(run) != 2:
+                raise PackageError('invalid journal delta run')
+            offset, encoded = run
+            if type(offset) is not int or offset < 0 \
+                    or type(encoded) is not str:
+                raise PackageError('invalid journal delta run offset')
+            try:
+                # binascii.Error is a ValueError subclass.
+                raw = base64.b64decode(encoded, validate=True)
+            except ValueError as exc:
+                raise PackageError('invalid journal delta bytes') from exc
+            if not raw or offset + len(raw) > size:
+                raise PackageError('journal delta run out of range')
+
+    def _load_state(self):
+        try:
+            raw = self.state_path.read_bytes()
+            state = json.loads(raw)
+        except (ValueError, UnicodeError, OSError) as exc:
+            raise PackageError(f'unreadable journal state: {exc}') from exc
+        if type(state) is not dict or state.get('format') != JOURNAL_FORMAT:
+            raise PackageError('invalid journal state format')
+        next_seq = state.get('next_seq')
+        current = state.get('current')
+        base = state.get('base')
+        raw_transitions = state.get('transitions')
+        if type(next_seq) is not int or next_seq < 0 \
+                or type(raw_transitions) is not list:
+            raise PackageError('invalid journal state')
+        if not self._valid_endpoint(current) or not self._valid_base(base):
+            raise PackageError('invalid journal current/base record')
+        records = []
+        for rec in raw_transitions:
+            if type(rec) is not dict:
+                raise PackageError('invalid journal transition')
+            seq, frm, to, version, changes = (
+                rec.get('seq'), rec.get('from'), rec.get('to'),
+                rec.get('version'), rec.get('changes'))
+            if type(seq) is not int or seq <= 0 \
+                    or type(frm) is not str or not VIEW.fullmatch(frm) \
+                    or type(to) is not str or not VIEW.fullmatch(to) \
+                    or frm == to \
+                    or type(version) is not str or not NAME.fullmatch(version) \
+                    or type(changes) is not dict:
+                raise PackageError('invalid journal transition record')
+            normalized = {}
+            for key, change in changes.items():
+                if type(key) is not str or not KEY.fullmatch(key):
+                    raise PackageError('invalid journal change coordinate')
+                self._validate_change(change)
+                normalized[key] = change
+            records.append({'seq': seq, 'from': frm, 'to': to,
+                            'version': version, 'changes': normalized})
+        records.sort(key=lambda record: record['seq'])
+        if records and records[-1]['seq'] > next_seq:
+            raise PackageError('journal sequence counter is inconsistent')
+        if len(records) > JOURNAL_MAX_TRANSITIONS:
+            records = records[-JOURNAL_MAX_TRANSITIONS:]
+        # The writer commits base == oldest retained from-view; reconcile
+        # defensively if an odd remnant is present.
+        state['transitions'] = records
+        return state
+
+    def _persist_state(self, state):
+        payload = json.dumps(state, separators=(',', ':'),
+                             sort_keys=True).encode('utf-8')
+        tmp_path = self.tmp_dir / (
+            f'state.{os.getpid()}.{secrets.token_hex(6)}.json.tmp')
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            view = memoryview(payload)
+            done = 0
+            while done < len(payload):
+                written = os.write(fd, view[done:])
+                if written <= 0:
+                    raise OSError('short write to journal state')
+                done += written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, self.state_path)
+        self._fsync_dir(self.dir)
+
+    def _clean_staging(self):
+        try:
+            entries = list(self.tmp_dir.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            try:
+                if path.is_file() or path.is_symlink():
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+
+    def _write_blob(self, digest, data):
+        """Store exact tile bytes at ``blobs/<digest>`` if absent."""
+        final_path = self.blob_dir / digest
+        if final_path.is_file() and not final_path.is_symlink():
+            return
+        tmp_path = self.tmp_dir / (
+            f'{digest}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            view = memoryview(data)
+            done = 0
+            while done < len(data):
+                written = os.write(fd, view[done:])
+                if written <= 0:
+                    raise OSError('short write to journal blob')
+                done += written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, final_path)
+
+    def _read_blob(self, digest):
+        path = self.blob_dir / digest
+        if path.is_symlink() or not path.is_file():
+            raise PackageError(f'journal blob missing for {digest}')
+        return path.read_bytes()
+
+    def _referenced_digests(self, state):
+        referenced = set(state['base']['tiles'].values())
+        for rec in state['transitions']:
+            for change in rec['changes'].values():
+                if type(change) is dict and change.get('kind') == 'full':
+                    referenced.add(change['digest'])
+        return referenced
+
+    def _garbage_collect(self, state):
+        referenced = self._referenced_digests(state)
+        removed = False
+        try:
+            entries = list(self.blob_dir.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            try:
+                if path.is_file() and not path.is_symlink() \
+                        and path.name not in referenced:
+                    path.unlink()
+                    removed = True
+            except FileNotFoundError:
+                pass
+        if removed:
+            self._fsync_dir(self.blob_dir)
+
+    # ------------------------------------------------------------ reconstruction
+    def _decode_change(self, change, from_entry):
+        """Return the full new tile bytes for one change entry."""
+        digest = change['digest']
+        size = change['size']
+        if change['kind'] == 'full':
+            data = self._read_blob(digest)
+        else:
+            if from_entry is None:
+                raise PackageError('journal delta has no base tile')
+            old_digest, old_data = from_entry
+            if len(old_data) != size:
+                raise PackageError('journal delta base length mismatch')
+            buffer = bytearray(old_data)
+            for offset, encoded in change['runs']:
+                raw = base64.b64decode(encoded, validate=True)
+                buffer[offset:offset + len(raw)] = raw
+            data = bytes(buffer)
+        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            raise PackageError('journal reconstructed tile fails verification')
+        return data
+
+    def _reconstruct_chain(self, base, transitions):
+        """Apply the base snapshot and transitions in order.
+
+        Returns ``[(view_ident, version, {key: (digest, bytes)}), ...]`` with
+        one endpoint for the base and one after every transition.
+        """
+        tiles = {}
+        for key, digest in base['tiles'].items():
+            data = self._read_blob(digest)
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise PackageError(f'journal base tile {key} fails digest')
+            tiles[key] = digest, data
+        endpoints = [(base['view'], base['version'], dict(tiles))]
+        for rec in transitions:
+            next_tiles = dict(tiles)
+            for key, change in rec['changes'].items():
+                if change is None:
+                    next_tiles.pop(key, None)
+                    continue
+                data = self._decode_change(change, tiles.get(key))
+                next_tiles[key] = change['digest'], data
+            tiles = next_tiles
+            endpoints.append((rec['to'], rec['version'], dict(tiles)))
+        return endpoints
+
+    def _version_for_view(self, state, view_ident):
+        for rec in state['transitions']:
+            if rec['to'] == view_ident:
+                return rec['version']
+        if state['base']['view'] == view_ident:
+            return state['base']['version']
+        raise PackageError('journal rotation base view is unknown')
+
+    # ------------------------------------------------------------ bootstrap / writes
+    def bootstrap(self, view):
+        """Commit the initial publication as the journal's base snapshot."""
+        with self.lock:
+            if not self.fresh or self.state_path.is_file():
+                # The directory already holds a committed journal; the server
+                # uses recovery instead of bootstrapping a second history.
+                self.state = self._load_state()
+                self.fresh = False
+                return
+            tiles = view.pack.tiles
+            for digest, data in tiles.values():
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise PackageError('initial journal tile fails digest')
+                self._write_blob(digest, data)
+            self._fsync_dir(self.blob_dir)
+            state = {
+                'format': JOURNAL_FORMAT,
+                'next_seq': 0,
+                'current': {'seq': 0, 'view': view.ident,
+                            'version': view.pack.version},
+                'base': {'view': view.ident, 'version': view.pack.version,
+                         'tiles': {key: digest
+                                   for key, (digest, _data) in tiles.items()}},
+                'transitions': [],
+            }
+            self._persist_state(state)
+            self.state = state
+            self.fresh = False
+
+    def _encode_change(self, old_entry, new_entry):
+        """Build the JSON change encoding for one coordinate diff."""
+        if new_entry is None:
+            return None
+        digest, data = new_entry
+        if old_entry is not None and old_entry[0] == digest:
+            return _JOURNAL_UNCHANGED
+        if old_entry is not None and len(old_entry[1]) == len(data):
+            runs = diff_byte_runs(old_entry[1], data)
+            run_bytes = sum(len(run_bytes) for _offset, run_bytes in runs)
+            if runs and run_bytes < len(data):
+                return {
+                    'kind': 'delta', 'digest': digest, 'size': len(data),
+                    'runs': [[offset, base64.b64encode(run_bytes).decode('ascii')]
+                             for offset, run_bytes in runs],
+                }
+        # Added coordinates, length changes and incompressible rewrites are
+        # self-contained full blobs.
+        self._write_blob(digest, data)
+        return {'kind': 'full', 'digest': digest, 'size': len(data)}
+
+    def record_transition(self, old_view, new_view):
+        """Durably append the ``old_view -> new_view`` publication transition.
+
+        The atomic state replace is the commit point: the new current view
+        identity and the retained transition history become visible together.
+        Returns the committed record.
+        """
+        with self.lock:
+            state = self.state
+            seq = state['next_seq'] + 1
+            changes = {}
+            keys = set(old_view.pack.tiles) | set(new_view.pack.tiles)
+            for key in sorted(keys, key=coord_sort_key):
+                old_entry = old_view.pack.tiles.get(key)
+                new_entry = new_view.pack.tiles.get(key)
+                encoded = self._encode_change(old_entry, new_entry)
+                if encoded is not _JOURNAL_UNCHANGED:
+                    changes[key] = encoded
+            self._fsync_dir(self.blob_dir)
+
+            record = {
+                'seq': seq, 'from': old_view.ident, 'to': new_view.ident,
+                'version': new_view.pack.version, 'changes': changes,
+            }
+            kept = (state['transitions'] + [record])[-JOURNAL_MAX_TRANSITIONS:]
+            new_base = state['base']
+            if kept[0]['from'] != state['base']['view']:
+                # Retention rotated: materialize the new oldest retained
+                # start view (the evicted transition's `to`) as a full base
+                # snapshot so the remaining chain stays independently
+                # reconstructable after the evicted delta is discarded.
+                endpoints = self._reconstruct_chain(
+                    state['base'], state['transitions'])
+                base_tiles = None
+                for view_ident, _version, tiles in endpoints:
+                    if view_ident == kept[0]['from']:
+                        base_tiles = tiles
+                        break
+                if base_tiles is None:
+                    raise PackageError('journal rotation base is not reconstructable')
+                for digest, data in base_tiles.values():
+                    self._write_blob(digest, data)
+                self._fsync_dir(self.blob_dir)
+                new_base = {
+                    'view': kept[0]['from'],
+                    'version': self._version_for_view(state, kept[0]['from']),
+                    'tiles': {key: digest
+                              for key, (digest, _data) in base_tiles.items()},
+                }
+            new_state = {
+                'format': JOURNAL_FORMAT,
+                'next_seq': seq,
+                'current': {'seq': seq, 'view': new_view.ident,
+                            'version': new_view.pack.version},
+                'base': new_base,
+                'transitions': kept,
+            }
+            self._persist_state(new_state)
+            self.state = new_state
+            self._garbage_collect(new_state)
+            return record
+
+    # ------------------------------------------------------------ protocol / recovery
+    def sync(self, from_ident):
+        """Resolve ``GET /sync?from=...``.
+
+        Returns ``(kind, payload, current_view_ident)`` where kind is
+        ``'current'`` (204), ``'ok'`` (200 with the one next transition) or
+        ``'gone'`` (410 for an expired or unknown cursor).  The complete
+        payload is materialized here, before the handler writes response
+        headers, so a paused socket reader still receives the whole promised
+        transition even after later publications rotate it out.
+        """
+        with self.lock:
+            state = self.state
+            current_view = state['current']['view']
+            if from_ident == current_view:
+                return 'current', None, current_view
+            transitions = state['transitions']
+            for index, rec in enumerate(transitions):
+                if rec['from'] != from_ident:
+                    continue
+                chain = self._reconstruct_chain(
+                    state['base'], transitions[:index])
+                from_tiles = chain[-1][2]
+                changes = {}
+                for key in sorted(rec['changes'], key=coord_sort_key):
+                    change = rec['changes'][key]
+                    if change is None:
+                        changes[key] = None
+                    else:
+                        data = self._decode_change(change, from_tiles.get(key))
+                        changes[key] = base64.b64encode(data).decode('ascii')
+                payload = {'from': rec['from'], 'to': rec['to'],
+                           'changes': changes}
+                return 'ok', payload, current_view
+            return 'gone', None, current_view
+
+    def recover_views(self):
+        """Rebuild ``(current View, previous View or None)`` from the journal.
+
+        View identifiers are the persisted ones, so cursors and the current
+        ``X-Tile-View`` survive the restart unchanged.
+        """
+        with self.lock:
+            state = self.state
+            endpoints = self._reconstruct_chain(
+                state['base'], state['transitions'])
+            current_ident = state['current']['view']
+            current_endpoint = endpoints[-1]
+            if current_endpoint[0] != current_ident:
+                raise PackageError('journal current view does not match chain')
+            _ident, version, tiles = current_endpoint
+            current_pack = Pack(version, MappingProxyType(dict(tiles)))
+            current_view = View(current_ident, current_pack)
+            previous_view = None
+            if len(endpoints) >= 2:
+                prev_ident, prev_version, prev_tiles = endpoints[-2]
+                previous_pack = Pack(
+                    prev_version, MappingProxyType(dict(prev_tiles)))
+                previous_view = View(prev_ident, previous_pack)
+            return current_view, previous_view
+
+    def known_view_idents(self):
+        state = self.state
+        idents = {state['current']['view'], state['base']['view']}
+        for rec in state['transitions']:
+            idents.add(rec['from'])
+            idents.add(rec['to'])
+        return idents
+
+
+_JOURNAL_UNCHANGED = object()
 
 
 class IntakeControl:
@@ -1825,6 +2377,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         endpoint = urlsplit(self.path)
         path = unquote(endpoint.path)
+        if path == '/sync':
+            self.handle_sync(endpoint.query)
+            return
         if path.startswith('/patch/'):
             self.handle_patch_get(path, endpoint.query)
             return
@@ -1864,6 +2419,56 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, data, 'image/x-portable-graymap',
                   {'X-Tile-Generation': view.pack.version, 'ETag': f'"{digest}"',
                    'X-Tile-View': view.ident})
+
+    # --------------------------------------------------------------- sync journal
+    def handle_sync(self, query):
+        journal = getattr(self.server, 'journal', None)
+        if journal is None:
+            self.text(404, 'sync support is disabled')
+            return
+        try:
+            parsed = parse_qs(query, keep_blank_values=True)
+        except ValueError as exc:
+            self.text(422, str(exc))
+            return
+        if set(parsed) != {'from'} or any(len(value) != 1
+                                          for value in parsed.values()):
+            self.text(422, 'sync requires exactly one from view')
+            return
+        try:
+            requested = checked_view(parsed['from'][0])
+        except PackageError as exc:
+            self.text(422, str(exc))
+            return
+        try:
+            kind, payload, current_view = journal.sync(requested)
+        except PackageError as exc:
+            self.log_error('sync journal failure: %r', exc)
+            self.text(500, 'sync journal failure')
+            return
+        if kind == 'current':
+            # The cursor already points at the live view: nothing to deliver.
+            self.send(204, b'', 'application/json',
+                      {'X-Tile-View': current_view})
+            return
+        if kind == 'gone':
+            # Expired (rotated out) or never-issued identifier; the client
+            # restarts from the current view named in the header.
+            self.text(410, 'sync cursor expired or unknown',
+                      {'X-Tile-View': current_view})
+            return
+        body = json.dumps(payload, separators=(',', ':'),
+                          sort_keys=False).encode('utf-8')
+        try:
+            # The complete transition payload is already materialized in
+            # ``body``; a paused reader blocks here with the whole promise
+            # retained in this frame, independent of later journal rotation.
+            self.send(200, body, 'application/json',
+                      {'X-Tile-View': payload['to']})
+        except OSError:
+            # The client disconnected or stopped reading; the stateless cursor
+            # can retry the same transition unchanged.
+            self.close_connection = True
 
     def do_POST(self):
         endpoint = urlsplit(self.path)
@@ -2336,10 +2941,36 @@ class IntakeHTTPServer(HTTPServer):
 
 def server(root, version, port=0, before_tile=None, before_read=None,
            patch_dir=None, archive_dir=None, before_seal=None,
-           required_tiles=None, intake_control=False):
+           required_tiles=None, intake_control=False, journal_dir=None):
     if root is not None and not isinstance(root, Path):
         root = Path(root)
-    if version is None:
+    journal = None
+    archive = None
+    if journal_dir is not None and version is not None:
+        # The sync journal is opt-in and fully persistent.  An empty directory
+        # bootstraps from root/version; a committed journal recovers the map
+        # and transition history from the journal alone (the source pack may
+        # already have been moved or deleted).
+        journal = SyncJournal(journal_dir)
+        if journal.fresh:
+            origin = Origin(root, version, before_read=before_read)
+            journal.bootstrap(origin.active)
+        else:
+            current_view, previous_view = journal.recover_views()
+            origin = Origin(root, version, before_read=before_read,
+                            initial_pack=current_view.pack,
+                            initial_view_id=current_view.ident)
+            for ident in journal.known_view_idents():
+                origin.used_views.add(ident)
+            if previous_view is not None:
+                # The pack immediately before the newest retained transition
+                # is restored as the rollback entry after a restart.
+                origin.previous = previous_view
+                origin.rollback_available = True
+        origin.journal = journal
+        if archive_dir is not None:
+            archive = ArchiveStore(archive_dir, before_seal=before_seal)
+    elif version is None:
         # Recovery takeover: no source pack is needed; the selected archive
         # becomes the active publication under a freshly minted view id.
         if archive_dir is None:
@@ -2350,8 +2981,8 @@ def server(root, version, port=0, before_tile=None, before_read=None,
         origin = Origin(root, None, before_read=before_read, initial_pack=pack)
     else:
         origin = Origin(root, version, before_read=before_read)
-        archive = (ArchiveStore(archive_dir, before_seal=before_seal)
-                   if archive_dir is not None else None)
+        if archive_dir is not None:
+            archive = ArchiveStore(archive_dir, before_seal=before_seal)
     control = IntakeControl()
     http = IntakeHTTPServer(('127.0.0.1', port), Handler, control)
     # The /intake route exists only when the operator explicitly enables it;
@@ -2361,6 +2992,7 @@ def server(root, version, port=0, before_tile=None, before_read=None,
     http.before_tile = before_tile or (lambda *_: None)
     http.patch = PatchStore(patch_dir, origin) if patch_dir is not None else None
     http.archive = archive
+    http.journal = journal
     return http
 
 
@@ -2371,6 +3003,8 @@ def main():
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--patch-dir', type=Path, default=None,
                         help='directory holding persistent revision state')
+    parser.add_argument('--journal-dir', type=Path, default=None,
+                        help='directory holding the persistent /sync transition journal')
     parser.add_argument('--archive-dir', type=Path, default=None,
                         help='directory holding sealed view archives')
     parser.add_argument('--intake-control', action='store_true',
@@ -2389,7 +3023,8 @@ def main():
             parser.error('INITIAL_VERSION is required unless '
                          '--required-tiles is given')
         http = server(args.root, args.version, args.port,
-                      patch_dir=args.patch_dir, archive_dir=args.archive_dir,
+                      patch_dir=args.patch_dir, journal_dir=args.journal_dir,
+                      archive_dir=args.archive_dir,
                       intake_control=args.intake_control)
     with http:
         print(f'Listening at 127.0.0.1:{http.server_port}', flush=True)
