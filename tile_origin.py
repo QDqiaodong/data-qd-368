@@ -37,6 +37,15 @@ CUTOUT_MAX_PIXELS = 8 * 1024 * 1024
 CUTOUT_CHUNK = 64 * 1024
 _PGM_SPACE = frozenset((9, 10, 11, 12, 13, 32))
 
+# Archive sealing / disaster-recovery protocol.
+ARCHIVE_STATE_FILE = 'archive-state.json'
+ARCHIVE_BLOB_DIR = 'blobs'
+ARCHIVE_TMP_DIR = 'tmp'
+ARCHIVE_FORMAT = 1
+ARCHIVE_MAX_RETAINED = 2
+REQUIRED_MIN_TILES = 1
+REQUIRED_MAX_TILES = 256
+
 
 class CutoutError(Exception):
     """A malformed cutout request; every rejection answers HTTP 422."""
@@ -299,6 +308,30 @@ def checked_view(value):
     return value
 
 
+def check_required_tiles(required):
+    """Validate the recovery station's ``required_tiles`` parameter.
+
+    It is a list (or tuple) of 1-256 distinct ``x/y`` coordinates.  A bare
+    string is rejected even though it is iterable, because it would enumerate
+    characters rather than coordinates.
+    """
+    if isinstance(required, str) or not isinstance(required, (list, tuple)):
+        raise PackageError('required_tiles must be a list of x/y coordinates')
+    count = len(required)
+    if not REQUIRED_MIN_TILES <= count <= REQUIRED_MAX_TILES:
+        raise PackageError(
+            f'required_tiles must contain {REQUIRED_MIN_TILES}-'
+            f'{REQUIRED_MAX_TILES} coordinates')
+    seen = set()
+    for key in required:
+        if type(key) is not str or not KEY.fullmatch(key):
+            raise PackageError(f'invalid required tile coordinate: {key!r}')
+        if key in seen:
+            raise PackageError(f'duplicate required tile coordinate: {key}')
+        seen.add(key)
+    return list(required)
+
+
 def new_view_id(used):
     while True:
         ident = ''.join(secrets.choice(VIEW_ALPHABET) for _ in range(22))
@@ -346,13 +379,19 @@ def read_pack(root, version):
 
 
 class Origin:
-    def __init__(self, root, version, before_read=None):
+    def __init__(self, root, version, before_read=None, initial_pack=None):
         self.root = root
         self.content = Content()
         self.before_read = before_read or (lambda *_: None)
         self.lock = Lock()
         self.used_views = set()
-        self.active = View(new_view_id(self.used_views), self._load(version))
+        if initial_pack is not None:
+            # Recovery takeover: the package is the verified bytes selected
+            # from the archive; publication still mints a brand-new view id.
+            initial = initial_pack
+        else:
+            initial = self._load(version)
+        self.active = View(new_view_id(self.used_views), initial)
         self.previous = None
         self.withdrawn = None
         self.rollback_available = False
@@ -745,6 +784,331 @@ class PatchStore:
             return self.origin.apply_patch(name, items, replacements)
 
 
+class ArchiveError(Exception):
+    """An archive-protocol rejection carrying the HTTP status to return."""
+
+    def __init__(self, status, message, headers=None):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.headers = headers
+
+
+class ArchiveStore:
+    """Crash-safe, content-addressed store of the two newest sealed views.
+
+    Disk layout (all inside ``archive_dir``)::
+
+        archive-state.json        # atomic commit point: <=2 retained records
+        blobs/<sha256>           # exact tile bytes, shared by digest
+        tmp/<digest>.<rand>.tmp  # staging for a seal in progress
+
+    A seal stages only digests that are not already stored, runs the
+    ``before_seal`` notification before publishing, promotes the blobs and
+    then replaces ``archive-state.json`` atomically with the retained set
+    trimmed to the two newest distinct view identifiers.  Claimability is
+    determined solely by the committed state, so a seal whose receipt was
+    never returned is either fully committed (state rename landed) or
+    completely absent; a partial new seal can never be selected.
+    """
+
+    def __init__(self, directory, before_seal=None):
+        self.dir = Path(directory)
+        self.blob_dir = self.dir / ARCHIVE_BLOB_DIR
+        self.tmp_dir = self.dir / ARCHIVE_TMP_DIR
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.blob_dir.mkdir(parents=True, exist_ok=True)
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.dir / ARCHIVE_STATE_FILE
+        # state_lock guards the committed state and the retry index.
+        self.state_lock = Lock()
+        # seal_lock makes actual seal operations mutually exclusive; retries
+        # of retained identifiers do not need it.
+        self.seal_lock = Lock()
+        self.before_seal = before_seal or (lambda view_ident: None)
+        self.state = self._load_state()
+        self.retry = {record['view']: record for record in self.state['seals']}
+        # Remove leftovers of seals killed before their commit point and drop
+        # blobs that no committed record references.
+        self._clean_staging()
+        self._garbage_collect()
+
+    # ------------------------------------------------------------ persistence
+    @staticmethod
+    def _fsync_dir(path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _load_state(self):
+        if not self.state_path.is_file():
+            return {'format': ARCHIVE_FORMAT, 'next_seq': 0, 'seals': []}
+        try:
+            raw = self.state_path.read_bytes()
+            state = json.loads(raw)
+        except (ValueError, UnicodeError, OSError) as exc:
+            raise PackageError(f'unreadable archive state: {exc}') from exc
+        if type(state) is not dict or state.get('format') != ARCHIVE_FORMAT:
+            raise PackageError('invalid archive state format')
+        next_seq = state.get('next_seq')
+        raw_seals = state.get('seals')
+        if type(next_seq) is not int or next_seq < 0 \
+                or type(raw_seals) is not list:
+            raise PackageError('invalid archive state')
+        records = []
+        seen_views = set()
+        for rec in raw_seals:
+            if type(rec) is not dict:
+                raise PackageError('invalid archive seal record')
+            seq, view, version, tiles = (
+                rec.get('seq'), rec.get('view'), rec.get('version'),
+                rec.get('tiles'))
+            if type(seq) is not int or seq <= 0 \
+                    or type(view) is not str or not VIEW.fullmatch(view) \
+                    or type(version) is not str or not NAME.fullmatch(version) \
+                    or type(tiles) is not dict or not 1 <= len(tiles) <= 256:
+                raise PackageError('invalid archive seal record')
+            normalized_tiles = {}
+            for key, digest in tiles.items():
+                if type(key) is not str or not KEY.fullmatch(key) \
+                        or type(digest) is not str \
+                        or not re.fullmatch(r'[a-f0-9]{64}', digest):
+                    raise PackageError('invalid archived tile manifest')
+                normalized_tiles[key] = digest
+            if view in seen_views:
+                raise PackageError('duplicate archived view identifier')
+            seen_views.add(view)
+            records.append({'seq': seq, 'view': view, 'version': version,
+                            'tiles': normalized_tiles})
+        records.sort(key=lambda record: record['seq'])
+        if records and records[-1]['seq'] > next_seq:
+            raise PackageError('archive sequence counter is inconsistent')
+        # The commit always trims to two in one replace; reconcile any odd
+        # remnant defensively by keeping the newest records.
+        if len(records) > ARCHIVE_MAX_RETAINED:
+            records = records[-ARCHIVE_MAX_RETAINED:]
+        return {'format': ARCHIVE_FORMAT, 'next_seq': next_seq,
+                'seals': records}
+
+    def _persist_state(self, state):
+        payload = json.dumps(state, separators=(',', ':'),
+                             sort_keys=True).encode('utf-8')
+        tmp_path = self.tmp_dir / (
+            f'state.{os.getpid()}.{secrets.token_hex(6)}.json.tmp')
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            view = memoryview(payload)
+            done = 0
+            while done < len(payload):
+                written = os.write(fd, view[done:])
+                if written <= 0:
+                    raise OSError('short write to archive state')
+                done += written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, self.state_path)
+        self._fsync_dir(self.dir)
+
+    def _clean_staging(self):
+        """Delete every staging file left by a killed or failed seal."""
+        try:
+            entries = list(self.tmp_dir.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            try:
+                if path.is_file() or path.is_symlink():
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+
+    def _referenced_digests(self, records):
+        referenced = set()
+        for record in records:
+            referenced.update(record['tiles'].values())
+        return referenced
+
+    def _garbage_collect(self):
+        referenced = self._referenced_digests(self.state['seals'])
+        removed = False
+        try:
+            entries = list(self.blob_dir.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            try:
+                if path.is_file() and path.name not in referenced:
+                    path.unlink()
+                    removed = True
+            except FileNotFoundError:
+                pass
+        if removed:
+            self._fsync_dir(self.blob_dir)
+
+    def _discard_staged(self, staged):
+        for _digest, path in staged:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------ sealing
+    def seal(self, expected, origin):
+        """Seal the view current at call start, or replay a retained receipt.
+
+        Returns an ``Outcome`` for the HTTP layer.  Raises ``ArchiveError``
+        with the HTTP status for a protocol rejection or storage failure.
+        """
+        # Retry of a still-retained identifier gets the identical receipt
+        # first: no new sequence, no state write and no reordering, even when
+        # the live current view has moved on or another seal is active.
+        with self.state_lock:
+            record = self.retry.get(expected)
+        if record is not None:
+            return Outcome(200, record['version'], record['view'])
+
+        if not self.seal_lock.acquire(blocking=False):
+            raise ArchiveError(409, 'another archive seal is in progress')
+        staged = []
+        try:
+            # Snapshot the immutable publication under the publication lock,
+            # then do all slow IO and the callback without holding it so tile
+            # reads and legal activations keep completing during the seal.
+            with origin.lock:
+                current = origin.active
+                if expected != current.ident:
+                    with self.state_lock:
+                        record = self.retry.get(expected)
+                    if record is not None:
+                        return Outcome(200, record['version'], record['view'])
+                    raise ArchiveError(
+                        409,
+                        'expected view is not the current view and is not retained')
+                view_ident = current.ident
+                version = current.pack.version
+                entries = list(current.pack.tiles.items())
+
+            # Stage every digest that is not already in the content store.
+            pending = {}
+            for key, (digest, data) in entries:
+                if type(digest) is not str or not re.fullmatch(
+                        r'[a-f0-9]{64}', digest):
+                    raise ArchiveError(500, f'sealed tile {key} has a bad digest')
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ArchiveError(500, f'sealed tile {key} fails its digest')
+                if digest not in pending and not (self.blob_dir / digest).is_file():
+                    pending[digest] = data
+            for digest, data in pending.items():
+                tmp_path = self.tmp_dir / (
+                    f'{digest}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT
+                             | os.O_EXCL, 0o644)
+                try:
+                    view = memoryview(data)
+                    done = 0
+                    while done < len(data):
+                        written = os.write(fd, view[done:])
+                        if written <= 0:
+                            raise OSError('short write to archive blob')
+                        done += written
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                staged.append((digest, tmp_path))
+
+            # Notification hook: this point is before the new seal is
+            # committed and therefore before the recovery station can claim
+            # it.  If the process is terminated here, only the previous
+            # committed seals remain recoverable.
+            self.before_seal(view_ident)
+
+            # Promote staged bytes into the content-addressed store.
+            for digest, tmp_path in staged:
+                final_path = self.blob_dir / digest
+                if not final_path.exists():
+                    os.replace(tmp_path, final_path)
+                else:
+                    self._discard_staged([(digest, tmp_path)])
+            if staged:
+                self._fsync_dir(self.blob_dir)
+
+            # Single commit point: append, keep the two newest distinct view
+            # records and atomically publish the new state.
+            with self.state_lock:
+                next_seq = self.state['next_seq'] + 1
+                new_record = {
+                    'seq': next_seq,
+                    'view': view_ident,
+                    'version': version,
+                    'tiles': {key: digest for key, (digest, _data) in entries},
+                }
+                seals = (self.state['seals'] + [new_record])[
+                    -ARCHIVE_MAX_RETAINED:]
+                new_state = {'format': ARCHIVE_FORMAT,
+                             'next_seq': next_seq, 'seals': seals}
+                self._persist_state(new_state)
+                self.state = new_state
+                self.retry = {rec['view']: rec for rec in seals}
+                # Rotate out blobs belonging to evicted seals.
+                referenced = self._referenced_digests(seals)
+                for path in self.blob_dir.iterdir():
+                    try:
+                        if path.is_file() and path.name not in referenced:
+                            path.unlink()
+                    except FileNotFoundError:
+                        pass
+                self._fsync_dir(self.blob_dir)
+            return Outcome(200, version, view_ident)
+        except ArchiveError:
+            self._discard_staged(staged)
+            raise
+        except Exception as exc:
+            self._discard_staged(staged)
+            raise ArchiveError(500, f'archive seal failed: {exc}') from exc
+        finally:
+            self.seal_lock.release()
+
+    # ------------------------------------------------------------ recovery
+    def select(self, required):
+        """Select the newest intact retained seal covering every coordinate.
+
+        Returns ``(record, Pack)``.  Newer records that lack a required
+        coordinate or fail byte/digest verification are skipped; packages are
+        never combined across seals.  Raises ``PackageError`` when no
+        qualified seal exists.
+        """
+        with self.state_lock:
+            candidates = list(reversed(self.state['seals']))
+        for record in candidates:
+            if any(key not in record['tiles'] for key in required):
+                continue
+            pack = self._load_record_pack(record)
+            if pack is not None:
+                return record, pack
+        raise PackageError(
+            'no retained archive is complete and covers all required tiles')
+
+    def _load_record_pack(self, record):
+        tiles = {}
+        for key, digest in record['tiles'].items():
+            path = self.blob_dir / digest
+            try:
+                if path.is_symlink() or not path.is_file():
+                    return None
+                data = path.read_bytes()
+            except OSError:
+                return None
+            if hashlib.sha256(data).hexdigest() != digest:
+                return None
+            tiles[key] = digest, data
+        return Pack(record['version'], MappingProxyType(tiles))
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
@@ -816,6 +1180,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/cutout':
             self.handle_cutout(endpoint.query)
             return
+        if path == '/archive':
+            self.handle_archive(endpoint.query)
+            return
         if endpoint.path not in ('/activate', '/rollback'):
             self.text(404, 'unknown endpoint')
             return
@@ -841,6 +1208,43 @@ class Handler(BaseHTTPRequestHandler):
             self.text(422, str(exc))
             return
         headers = {'X-Tile-View': outcome.view} if outcome.status == 200 and outcome.view else None
+        self.text(outcome.status, outcome.body, headers)
+
+    # ------------------------------------------------------------- archive
+    def handle_archive(self, query):
+        store = getattr(self.server, 'archive', None)
+        if store is None:
+            self.text(404, 'archive support is disabled')
+            return
+        # The seal request is bodyless, like activation and rollback.
+        if self.headers.get('Transfer-Encoding') \
+                or self.headers.get('Content-Length', '0') != '0':
+            self.close_connection = True
+            self.text(400, '/archive does not accept a body')
+            return
+        try:
+            try:
+                parsed = parse_qs(query, keep_blank_values=True,
+                                  max_num_fields=1, strict_parsing=True)
+            except ValueError as exc:
+                raise PackageError(str(exc)) from exc
+            if set(parsed) != {'expected'} or len(parsed['expected']) != 1:
+                raise PackageError('archive requires exactly one expected view')
+            expected = checked_view(parsed['expected'][0])
+        except PackageError as exc:
+            self.text(422, str(exc))
+            return
+        try:
+            outcome = store.seal(expected, self.server.origin)
+        except ArchiveError as exc:
+            self.text(exc.status, exc.message, exc.headers)
+            return
+        except Exception as exc:  # never let a worker thread die without a reply
+            self.log_error('archive seal failure: %r', exc)
+            self.text(500, 'archive seal failed')
+            return
+        headers = {'X-Tile-View': outcome.view} \
+            if outcome.status == 200 and outcome.view else None
         self.text(outcome.status, outcome.body, headers)
 
     # ------------------------------------------------------------- cutout
@@ -1162,25 +1566,55 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def server(root, version, port=0, before_tile=None, before_read=None,
-           patch_dir=None):
-    origin = Origin(root, version, before_read=before_read)
+           patch_dir=None, archive_dir=None, before_seal=None,
+           required_tiles=None):
+    if root is not None and not isinstance(root, Path):
+        root = Path(root)
+    if version is None:
+        # Recovery takeover: no source pack is needed; the selected archive
+        # becomes the active publication under a freshly minted view id.
+        if archive_dir is None:
+            raise PackageError('recovery takeover requires archive_dir')
+        required = check_required_tiles(required_tiles)
+        archive = ArchiveStore(archive_dir, before_seal=before_seal)
+        _record, pack = archive.select(required)
+        origin = Origin(root, None, before_read=before_read, initial_pack=pack)
+    else:
+        origin = Origin(root, version, before_read=before_read)
+        archive = (ArchiveStore(archive_dir, before_seal=before_seal)
+                   if archive_dir is not None else None)
     http = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     http.origin = origin
     http.before_tile = before_tile or (lambda *_: None)
     http.patch = PatchStore(patch_dir, origin) if patch_dir is not None else None
+    http.archive = archive
     return http
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
-    parser.add_argument('version')
+    parser.add_argument('version', nargs='?', default=None)
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--patch-dir', type=Path, default=None,
                         help='directory holding persistent revision state')
+    parser.add_argument('--archive-dir', type=Path, default=None,
+                        help='directory holding sealed view archives')
+    parser.add_argument('--required-tiles', default=None,
+                        help='comma-separated x/y coordinates for recovery '
+                             'takeover (implies version None)')
     args = parser.parse_args()
-    with server(args.root, args.version, args.port,
-                patch_dir=args.patch_dir) as http:
+    if args.required_tiles is not None:
+        required = [item for item in args.required_tiles.split(',') if item]
+        http = server(args.root, None, args.port,
+                      archive_dir=args.archive_dir, required_tiles=required)
+    else:
+        if not args.version:
+            parser.error('INITIAL_VERSION is required unless '
+                         '--required-tiles is given')
+        http = server(args.root, args.version, args.port,
+                      patch_dir=args.patch_dir, archive_dir=args.archive_dir)
+    with http:
         print(f'Listening at 127.0.0.1:{http.server_port}', flush=True)
         http.serve_forever()
 
