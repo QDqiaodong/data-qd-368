@@ -18,6 +18,16 @@ A tile is usable only when it exists in the view the cutout acquired, is a binar
 
 A successful response is `200` with `Content-Type: image/x-portable-graymap`, a `P5\n<width> <height>\n255\n` header followed by row-major pixels, an exact `Content-Length`, an `ETag` of the quoted lowercase SHA-256 of the complete body, and `X-Tile-View` naming the view used. The response is streamed from the verified tile bytes in fixed-size chunks with no full rectangle buffered, so pausing the body read does not block legal `/activate` calls: the cutout keeps delivering the view it acquired, while new requests see the current pack.
 
+## Intake protection
+
+`server(root, version, ..., intake_control=True)` turns on in-process intake protection for slow `/cutout` senders; the process and its listening address never change. Without the flag the new control route answers `404`, every old call keeps working unchanged, and cutout bodies still use the original 1–32 KiB `Content-Length` limit and JSON format. One selector thread fronts every client connection and fully frames each request (buffering length-delimited bodies) before handing it to a fixed, bounded worker pool, so a client that sends its headers and then stalls never pins a worker thread.
+
+`POST /intake?mode=guard` and `POST /intake?mode=normal` are empty-body requests that answer `204`; the initial mode is `normal`. Re-selecting the mode already in force is a successful no-op and never restarts the deadlines of requests already waiting. A missing/unknown `mode`, a duplicated parameter, or any request body answers `422`; with control disabled the route answers `404`. While guard is engaged, ordinary `/generation`, `/tile` and legal `/activate` calls keep completing, and switching modes never changes the listening address or process.
+
+In `guard`, a connection whose legal `/cutout` headers arrived but whose body is incomplete has one second to finish the body. Bodies already waiting when guard is engaged start their deadline at the switch; later arrivals start theirs when the legal headers complete. Bytes trickling in within the window never extend the deadline. A body that completes in time is processed in the original JSON format; one that misses the window is answered `408` and the connection is closed, without occupying a cutout delivery slot. Switching back to `normal` cancels every deadline that has not fired, and requests that already ended are never revived. No other endpoint uses this body deadline.
+
+Guard also admits at most two concurrent cutout deliveries. A delivery started before the switch (even if more than two were running) still occupies a slot and completes with its original bytes, digest and view. A structurally valid, fully-bodied cutout that finds both slots full answers `503` on the same keep-alive connection, which can immediately retry or issue queries. A slot is held from admission until the client consumes the response and reuses the connection, or the connection breaks; pausing a download after the success headers does not release it. Returning to `normal` removes the two-delivery limit. Already-started responses are never truncated or reformed by a mode switch or a map activation.
+
 
 ## Revision patches
 

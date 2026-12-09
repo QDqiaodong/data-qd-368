@@ -2,14 +2,19 @@
 import argparse
 from dataclasses import dataclass
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
+import selectors
+import socket as socket_module
 import string
-from threading import Lock, local
+import time
+from threading import Lock, local, Thread
 from types import MappingProxyType
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -45,6 +50,13 @@ ARCHIVE_FORMAT = 1
 ARCHIVE_MAX_RETAINED = 2
 REQUIRED_MIN_TILES = 1
 REQUIRED_MAX_TILES = 256
+
+# Intake protection (POST /intake) protocol.
+INTAKE_GUARD_SECONDS = 1.0
+INTAKE_IDLE_SECONDS = 6.0
+INTAKE_CUTOUT_SLOTS = 2
+INTAKE_WORKERS = 10
+INTAKE_READ_CHUNK = 65536
 
 
 class CutoutError(Exception):
@@ -1109,12 +1121,694 @@ class ArchiveStore:
         return Pack(record['version'], MappingProxyType(tiles))
 
 
+class IntakeControl:
+    """Shared state behind ``POST /intake?mode=...``.
+
+    The controller owns the guard mode, the cutout delivery slots and the set
+    of connections still collecting a cutout body.  Every operation is cheap
+    and lock-held only briefly so the selector thread never blocks on it.
+    """
+
+    def __init__(self):
+        self.lock = Lock()
+        self.guard = False
+        # Cutout deliveries currently in progress while guard is engaged.  In
+        # normal mode no slots are reserved, so this stays zero; switching to
+        # guard seeds it with the cutouts already streaming at that instant.
+        self.deliveries = 0
+        # Connections whose legal /cutout headers arrived but whose body is
+        # still incomplete; only these receive the one-second guard deadline.
+        self.awaiting = set()
+        # Cutout connections whose success response is still draining at the
+        # moment of a switch to guard, so they occupy a slot even though they
+        # started before the limit existed.
+        self.streaming = set()
+        # Optional IntakeManager hook invoked (under no lock) after a mode
+        # switch so the selector's interest masks can be updated.
+        self.on_mode_change = None
+
+    def set_mode(self, mode):
+        """Switch modes; return False when the mode is already current.
+
+        Re-selecting the current mode is a no-op, so deadlines already running
+        for in-flight requests keep their original expiry.
+        """
+        affected = []
+        with self.lock:
+            want_guard = mode == 'guard'
+            if want_guard == self.guard:
+                return False
+            self.guard = want_guard
+            if want_guard:
+                # New arrivals start their one-second deadline when their legal
+                # headers complete; bodies already waiting start it now.
+                now = time.monotonic()
+                for state in self.awaiting:
+                    state.arm_cutout(now + INTAKE_GUARD_SECONDS)
+                # Deliveries already in progress count against the two-slot
+                # limit from the instant guard engages (possibly more than
+                # two).  A paused client never sends, so its connection stays
+                # non-readable and keeps the slot until it disconnects or
+                # issues its next request after consuming the response.
+                for state in self.streaming:
+                    state.holds_cutout_slot = True
+                    self.deliveries += 1
+                    affected.append(state)
+            else:
+                # Normal mode cancels every still-pending guard deadline;
+                # requests that already ended are not revived.  The two-slot
+                # limit disappears, and existing deliveries simply stop being
+                # counted while they finish on their own.
+                for state in self.awaiting:
+                    state.cancel_cutout()
+                for state in self.streaming:
+                    if state.holds_cutout_slot:
+                        state.holds_cutout_slot = False
+                        affected.append(state)
+                self.deliveries = 0
+        if self.on_mode_change is not None:
+            self.on_mode_change(want_guard, affected)
+        return True
+
+    def register_cutout(self, state):
+        with self.lock:
+            self.awaiting.add(state)
+            if self.guard:
+                state.arm_cutout(time.monotonic() + INTAKE_GUARD_SECONDS)
+
+    def unregister_cutout(self, state):
+        with self.lock:
+            self.awaiting.discard(state)
+
+    def register_streaming(self, state):
+        """Track a cutout whose response is draining.
+
+        In guard mode the handler already reserved the slot via admit_cutout,
+        so this only records the state.  In normal mode no slot exists yet; a
+        later switch to guard reserves one through set_mode.
+        """
+        with self.lock:
+            self.streaming.add(state)
+            return state.holds_cutout_slot
+
+    def unregister_streaming(self, state):
+        with self.lock:
+            self.streaming.discard(state)
+
+    def admit_cutout(self):
+        """Reserve a guard delivery slot.
+
+        Normal mode has no limit and always admits.  In guard mode a False
+        result means the two delivery slots are full (HTTP 503).
+        """
+        with self.lock:
+            if not self.guard:
+                return True
+            if self.deliveries >= INTAKE_CUTOUT_SLOTS:
+                return False
+            self.deliveries += 1
+            return True
+
+    def release_cutout(self):
+        with self.lock:
+            if self.deliveries > 0:
+                self.deliveries -= 1
+
+    def reset_for_shutdown(self):
+        with self.lock:
+            for state in list(self.awaiting):
+                state.cancel_cutout()
+
+
+class _IntakeRawReader(io.RawIOBase):
+    """Raw IO feeding intake-buffered bytes first, then the real socket."""
+
+    def __init__(self, sock):
+        self._sock = sock
+
+    def readable(self):
+        return True
+
+    def writable(self):
+        return False
+
+    def readinto(self, buffer):
+        prefix = self._sock._buf
+        if prefix:
+            take = min(len(buffer), len(prefix))
+            buffer[:take] = prefix[:take]
+            self._sock._buf = prefix[take:]
+            return take
+        return self._sock._sock.recv_into(buffer, len(buffer))
+
+
+class _IntakeWriteFile:
+    """Unbuffered write side so every response byte reaches the socket."""
+
+    def __init__(self, sock):
+        self._sock = sock
+
+    def write(self, data):
+        self._sock.sendall(bytes(data))
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+    def writable(self):
+        return True
+
+    def fileno(self):
+        return self._sock.fileno()
+
+
+class PreloadedSocket:
+    """Raw socket wrapper presenting bytes the intake thread already read.
+
+    The selector thread fully buffers request bodies before handing a
+    connection to a worker.  ``http.server`` builds buffered file objects over
+    the raw socket, so the read side serves those preloaded bytes first and
+    then transparently falls through to the real socket.
+    """
+
+    def __init__(self, sock, preloaded):
+        self._sock = sock
+        self._buf = bytearray(preloaded)
+        self._reader = None
+        # Delivery flags read back by the intake worker after the handler runs.
+        self._is_cutout_delivery = False
+        self._holds_cutout_slot = False
+        self._done_close = False
+
+    def makefile(self, mode='r', buffering=None, *, encoding=None,
+                 errors=None, newline=None):
+        if 'r' in mode:
+            # BufferedReader keeps any over-read internally; its contents are
+            # recovered in Handler.finish() as the next request's prefix.
+            self._reader = io.BufferedReader(_IntakeRawReader(self))
+            return self._reader
+        return _IntakeWriteFile(self)
+
+    def settimeout(self, value):
+        return self._sock.settimeout(value)
+
+    def gettimeout(self):
+        return self._sock.gettimeout()
+
+    def setblocking(self, flag):
+        return self._sock.setblocking(flag)
+
+    def getsockname(self):
+        return self._sock.getsockname()
+
+    def getpeername(self):
+        return self._sock.getpeername()
+
+    def fileno(self):
+        return self._sock.fileno()
+
+    def shutdown(self, how):
+        return self._sock.shutdown(how)
+
+    def close(self):
+        if self._reader is not None:
+            try:
+                self._reader.detach()
+            except (OSError, ValueError):
+                pass
+        return self._sock.close()
+
+    def sendall(self, data):
+        return self._sock.sendall(data)
+
+    def send(self, data, flags=0):
+        return self._sock.send(data, flags)
+
+    @property
+    def family(self):
+        return self._sock.family
+
+    @property
+    def type(self):
+        return self._sock.type
+
+    @property
+    def proto(self):
+        return self._sock.proto
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+class _ConnectionState:
+    """Selector-side bookkeeping for one accepted client socket."""
+
+    def __init__(self, sock, client_address=None):
+        self.sock = sock
+        self.client_address = client_address
+        self.inbound = bytearray()
+        self.headers = None
+        self.body_needed = 0
+        self.body_start = 0
+        self.cutout = False
+        self.deadline = None  # absolute monotonic guard deadline, or None
+        self.idle_since = time.monotonic()
+        self.closed = False
+        self.holds_cutout_slot = False
+        # True while a cutout success response is draining on this socket;
+        # the controller keeps these states to count them on a guard switch.
+        self.is_cutout_stream = False
+
+    def arm_cutout(self, deadline):
+        self.deadline = deadline
+
+    def cancel_cutout(self):
+        self.deadline = None
+
+
+_REQUEST_LINE = re.compile(rb'^([!-~]+) ([!-~]+) HTTP/1\.1$')
+
+
+def _parse_headers(blob):
+    """Parse a complete HTTP/1.1 head block.
+
+    Returns ``(method, target, headers, head_length, framing)`` where framing
+    is ``('length', n)``, ``('chunked',)``, ``('empty',)`` or ``('invalid',)``.
+    """
+    head, _, _rest = blob.partition(b'\r\n\r\n')
+    lines = head.split(b'\r\n')
+    match = _REQUEST_LINE.fullmatch(lines[0])
+    if match is None:
+        return None
+    method, target = match.group(1).decode('latin-1'), match.group(2).decode('latin-1')
+    headers = []
+    seen = set()
+    for line in lines[1:]:
+        name, sep, value = line.partition(b':')
+        if not sep or not name or name[:1].isspace() or name[-1:].isspace():
+            return None
+        try:
+            key = name.decode('latin-1')
+            val = value.strip(b' \t').decode('latin-1')
+        except UnicodeDecodeError:
+            return None
+        lname = key.lower()
+        if lname in seen:
+            return None
+        seen.add(lname)
+        headers.append((lname, val))
+    header_map = {key: value for key, value in headers}
+    if 'transfer-encoding' in header_map:
+        framing = ('chunked',)
+    else:
+        declared = header_map.get('content-length')
+        if declared is None:
+            framing = ('empty',)
+        elif not re.fullmatch(r'[0-9]+', declared):
+            framing = ('invalid',)
+        else:
+            framing = ('length', int(declared))
+    return method, target, header_map, len(head) + 4, framing
+
+
+class IntakeManager:
+    """One selector thread that fronts every client connection.
+
+    Slow request bodies are collected here instead of pinning a worker thread:
+    a paused /cutout sender only costs its socket's selector registration.
+    Complete requests are dispatched to a bounded worker pool, and keep-alive
+    sockets return here after each response.
+    """
+
+    def __init__(self, server):
+        self.server = server
+        self.control = server.intake_control
+        self.selector = selectors.DefaultSelector()
+        self.states = {}
+        self.jobs = queue.Queue()
+        self.wake_r, self.wake_w = socket_module.socketpair()
+        self.wake_r.setblocking(False)
+        self.wake_w.setblocking(False)
+        self.selector.register(self.wake_r, selectors.EVENT_READ, None)
+        self._workers = []
+        for _ in range(INTAKE_WORKERS):
+            thread = Thread(target=self._worker_loop, daemon=True)
+            thread.start()
+            self._workers.append(thread)
+        self.thread = Thread(target=self._run, daemon=True)
+        self.stopping = False
+        self.control.on_mode_change = self._mode_changed
+
+    def _mode_changed(self, guard, affected):
+        # The selector always watches readability, which is all the slot
+        # lifetime needs; nothing to re-register.  Wake the loop so freshly
+        # armed guard deadlines take effect promptly.
+        self.wake()
+
+    def start(self):
+        self.thread.start()
+
+    # ------------------------------------------------------------ lifecycle
+    def wake(self):
+        try:
+            self.wake_w.send(b'\x00')
+        except (BlockingIOError, OSError):
+            pass
+
+    def register(self, sock, client_address):
+        sock.setblocking(False)
+        state = _ConnectionState(sock, client_address)
+        self.states[sock.fileno()] = state
+        self.selector.register(sock, selectors.EVENT_READ, state)
+        self.wake()
+
+    def close_state(self, state):
+        if state.closed:
+            return
+        state.closed = True
+        if state.cutout:
+            self.control.unregister_cutout(state)
+        if state.is_cutout_stream:
+            self.control.unregister_streaming(state)
+        if state.holds_cutout_slot:
+            # The connection is gone (or being replaced); its delivery ends.
+            self.control.release_cutout()
+            state.holds_cutout_slot = False
+        try:
+            self.selector.unregister(state.sock)
+        except (KeyError, OSError):
+            pass
+        try:
+            state.sock.close()
+        except OSError:
+            pass
+        self.states.pop(state.sock.fileno(), None)
+
+    def shutdown(self):
+        self.stopping = True
+        self.control.reset_for_shutdown()
+        self.wake()
+        for state in list(self.states.values()):
+            self.close_state(state)
+        # One sentinel per worker, after no more jobs can be enqueued.
+        for _ in self._workers:
+            self.jobs.put(None)
+        self.wake()
+        self.thread.join(timeout=5)
+        for thread in self._workers:
+            thread.join(timeout=2)
+        for sock in (self.wake_r, self.wake_w):
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            self.selector.close()
+        except OSError:
+            pass
+
+    # --------------------------------------------------------- selector loop
+    def _run(self):
+        while not self.stopping:
+            timeout = min(self._next_timeout(), 0.2)
+            try:
+                events = self.selector.select(timeout)
+            except OSError:
+                break
+            now = time.monotonic()
+            for key, mask in events:
+                if key.data is None:
+                    self._drain_wake()
+                    continue
+                self._readable(key.data, now)
+            if not events:
+                self._sweep(now)
+
+    def _next_timeout(self):
+        soonest = time.monotonic() + INTAKE_IDLE_SECONDS
+        for state in self.states.values():
+            if state.deadline is not None:
+                soonest = min(soonest, state.deadline)
+            else:
+                soonest = min(soonest, state.idle_since + INTAKE_IDLE_SECONDS)
+        return max(0.01, soonest - time.monotonic())
+
+    def _sweep(self, now):
+        for state in list(self.states.values()):
+            if state.deadline is not None and now >= state.deadline:
+                self._reply_408_and_close(state)
+            elif (not state.is_cutout_stream
+                    and now - state.idle_since >= INTAKE_IDLE_SECONDS):
+                # A cutout whose response is being downloaded is exempt from
+                # the idle limit so a deliberately paused reader keeps its
+                # delivery and its slot for as long as the connection survives.
+                self.close_state(state)
+
+    def _drain_wake(self):
+        try:
+            while self.wake_r.recv(4096):
+                pass
+        except (BlockingIOError, OSError):
+            pass
+
+    def _readable(self, state, now):
+        try:
+            chunk = state.sock.recv(INTAKE_READ_CHUNK)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            self.close_state(state)
+            return
+        state.idle_since = now
+        if not chunk:
+            # The peer half-closed its write side.  A request whose headers
+            # (and partial body) already arrived is dispatched so the handler
+            # returns its ordinary truncation rejection; an idle socket closes.
+            if state.headers is not None and state.framing[0] == 'length' \
+                    and len(state.inbound) - state.body_start < state.body_needed:
+                self._dispatch(state, buffered=bytes(state.inbound))
+                return
+            self.close_state(state)
+            return
+        # Inbound data while a cutout delivery slot is held and no next
+        # request is being uploaded yet means the client finished consuming
+        # that response and is reusing the connection: the delivery has ended
+        # and its slot returns to the pool.  A paused reader never sends, so a
+        # paused download keeps holding its slot.
+        if state.holds_cutout_slot and state.headers is None:
+            state.holds_cutout_slot = False
+            state.is_cutout_stream = False
+            self.control.unregister_streaming(state)
+            self.control.release_cutout()
+        state.inbound.extend(chunk)
+        self._advance(state)
+
+    def _advance(self, state):
+        if state.headers is None:
+            if b'\r\n\r\n' not in state.inbound:
+                if len(state.inbound) > 64 * 1024:
+                    self.close_state(state)
+                return
+            parsed = _parse_headers(bytes(state.inbound))
+            if parsed is None:
+                self.close_state(state)
+                return
+            method, target, header_map, head_len, framing = parsed
+            state.headers = (method, target, header_map)
+            state.head_len = head_len
+            state.framing = framing
+            state.body_start = head_len
+            if framing[0] == 'invalid':
+                self.close_state(state)
+                return
+            if framing[0] == 'chunked':
+                # Chunked bodies cannot be framed cheaply; let a worker apply
+                # the existing protocol rejection (422) and close handling.
+                self._dispatch(state, buffered=bytes(state.inbound))
+                return
+            length = framing[1] if framing[0] == 'length' else 0
+            state.body_needed = length
+            if self._is_guarded_cutout(method, target, header_map, length):
+                state.cutout = True
+                self.control.register_cutout(state)
+        if state.framing[0] == 'empty':
+            self._dispatch(state, buffered=bytes(state.inbound))
+            return
+        length = state.body_needed
+        # Every protocol body is bounded (cutout 32 KiB, patch 256 KiB), so a
+        # complete length-delimited body is buffered here before dispatch; a
+        # partial body simply waits for more selector reads or its deadline.
+        if len(state.inbound) - state.body_start < length:
+            return
+        self._dispatch(state, buffered=bytes(state.inbound))
+
+    @staticmethod
+    def _is_guarded_cutout(method, target, header_map, length):
+        if method != 'POST':
+            return False
+        split = urlsplit(target)
+        if split.path != '/cutout' or split.query:
+            return False
+        return 1 <= length <= CUTOUT_MAX_BODY
+
+    def _reply_408_and_close(self, state):
+        body = b'request body intake deadline exceeded'
+        head = (
+            b'HTTP/1.1 408 Request Timeout\r\n'
+            b'Content-Length: %d\r\n'
+            b'Content-Type: text/plain\r\n'
+            b'Connection: close\r\n\r\n' % len(body))
+        try:
+            state.sock.sendall(head + body)
+        except OSError:
+            pass
+        self.close_state(state)
+
+    def _dispatch(self, state, buffered):
+        state.headers = None
+        state.inbound = bytearray()
+        state.deadline = None
+        if state.cutout:
+            self.control.unregister_cutout(state)
+            state.cutout = False
+        try:
+            self.selector.unregister(state.sock)
+        except (KeyError, OSError):
+            pass
+        self.states.pop(state.sock.fileno(), None)
+        state.sock.setblocking(True)
+        self.jobs.put((state.sock, state.client_address, buffered))
+
+    # ------------------------------------------------------------ workers
+    def _worker_loop(self):
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                return
+            sock, client_address, buffered = job
+            close = False
+            prefix = b''
+            is_cutout = False
+            holds_slot = False
+            try:
+                close, prefix, is_cutout, holds_slot = self._serve_one(
+                    sock, client_address, buffered)
+            except Exception:
+                close = True
+            if close or self.stopping:
+                if holds_slot:
+                    self.control.release_cutout()
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                continue
+            state = _ConnectionState(sock, client_address)
+            state.inbound = bytearray(prefix)
+            if is_cutout:
+                # Track the draining response so a switch to guard can count
+                # it, and keep its slot while guard is already engaged.  The
+                # slot lives until the client sends again (proving it consumed
+                # the response and is reusing the connection) or disconnects;
+                # a paused reader never sends, so the slot stays held.
+                state.is_cutout_stream = True
+                state.holds_cutout_slot = holds_slot
+                self.control.register_streaming(state)
+            self.states[sock.fileno()] = state
+            try:
+                sock.setblocking(False)
+                self.selector.register(sock, selectors.EVENT_READ, state)
+                self.wake()
+                # A completed next request may already sit in the prefix;
+                # _advance dispatches and removes the state in that case.
+                if state.inbound and not state.closed:
+                    self._advance(state)
+            except (KeyError, OSError):
+                self.close_state(state)
+
+    def _serve_one(self, sock, client_address, buffered):
+        wrapped = PreloadedSocket(sock, buffered)
+        handler = self.server.RequestHandlerClass
+        # One handler instance services exactly one request; the keep-alive
+        # socket then returns to the selector for the next one.
+        handler(wrapped, client_address, self.server)
+        is_cutout = getattr(wrapped, '_is_cutout_delivery', False)
+        holds_slot = getattr(wrapped, '_holds_cutout_slot', False)
+        return (getattr(wrapped, '_done_close', True),
+                bytes(wrapped._buf), is_cutout, holds_slot)
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
     def setup(self):
-        self.request.settimeout(6)
+        # Let the base class build its buffered file objects with the default
+        # timeout first.
         super().setup()
+        # The intake selector owns read deadlines and a streaming cutout must
+        # survive a paused response reader, so worker sockets block without a
+        # short socket timeout once their single request is being serviced.
+        if isinstance(self.request, PreloadedSocket):
+            self.request.settimeout(None)
+            self.connection.settimeout(None)
+
+    def handle(self):
+        """Service one framed request, then hand the socket back to intake."""
+        self.raw_requestline = self.rfile.readline(65537)
+        if len(self.raw_requestline) > 65536:
+            self.requestline = ''
+            self.request_version = ''
+            self.command = ''
+            self.send_error(414)
+            self.close_connection = True
+            return
+        if not self.raw_requestline:
+            self.close_connection = True
+            return
+        if not self.parse_request():
+            return
+        mname = 'do_' + self.command
+        if not hasattr(self, mname):
+            self.send_error(501, "Unsupported method (%r)" % self.command)
+            return
+        method = getattr(self, mname)
+        method()
+
+    def finish(self):
+        # Recover bytes already held in the reader's in-memory buffer without
+        # performing a blocking socket read, so the intake layer sees a clean
+        # request boundary and a keep-alive socket never stalls here.
+        leftover = b''
+        if isinstance(self.rfile, io.BufferedReader):
+            try:
+                # Temporarily make the underlying socket non-blocking: a
+                # buffered reader returns its held bytes immediately, and when
+                # nothing is buffered the raw read simply raises instead of
+                # waiting for the next request.
+                self.connection.setblocking(False)
+                buffered = self.rfile.peek(1)
+                if buffered:
+                    leftover = bytes(buffered)
+            except (OSError, BlockingIOError):
+                leftover = b''
+            finally:
+                try:
+                    self.connection.setblocking(True)
+                except OSError:
+                    self.close_connection = True
+        try:
+            super().finish()
+        except OSError:
+            self.close_connection = True
+        wrapped = self.connection
+        if isinstance(wrapped, PreloadedSocket):
+            # Unconsumed preloaded bytes plus any over-read become the next
+            # request's prefix; the flag tells the worker whether to keep the
+            # underlying socket open for another request.
+            wrapped._buf = bytearray(bytes(wrapped._buf) + leftover)
+            wrapped._done_close = self.close_connection
 
     def send(self, status, data, content_type, headers=None):
         self.send_response(status)
@@ -1174,6 +1868,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         endpoint = urlsplit(self.path)
         path = unquote(endpoint.path)
+        if path == '/intake':
+            self.handle_intake(endpoint.query)
+            return
         if path.startswith('/patch/'):
             self.handle_patch_post(path, endpoint.query)
             return
@@ -1247,6 +1944,31 @@ class Handler(BaseHTTPRequestHandler):
             if outcome.status == 200 and outcome.view else None
         self.text(outcome.status, outcome.body, headers)
 
+    # -------------------------------------------------------------- intake
+    def handle_intake(self, query):
+        if not getattr(self.server, 'intake_enabled', False):
+            self.text(404, 'intake control is disabled')
+            return
+        # The control request is bodyless, like activation.
+        if self.headers.get('Transfer-Encoding') \
+                or self.headers.get('Content-Length', '0') != '0':
+            self.close_connection = True
+            self.text(422, '/intake does not accept a body')
+            return
+        try:
+            parsed = parse_qs(query, keep_blank_values=True,
+                             max_num_fields=1, strict_parsing=True)
+            if set(parsed) != {'mode'} or len(parsed['mode']) != 1:
+                raise PackageError('intake requires exactly one mode')
+            mode = parsed['mode'][0]
+            if mode not in ('guard', 'normal'):
+                raise PackageError('mode must be guard or normal')
+        except (OSError, ValueError) as exc:
+            self.text(422, str(exc))
+            return
+        self.server.intake_control.set_mode(mode)
+        self.send(204, b'', 'text/plain')
+
     # ------------------------------------------------------------- cutout
     def handle_cutout(self, query):
         if query:
@@ -1276,6 +1998,22 @@ class Handler(BaseHTTPRequestHandler):
             side, cells, box = validate_cutout_request(request)
             left, top, width, height = box
 
+            # Guard mode admits at most two cutout deliveries at once.  A
+            # rejected request takes no slot; an admitted one is tracked by the
+            # intake layer until the client consumes it or the connection
+            # breaks, so a paused download keeps its place.
+            control = getattr(self.server, 'intake_control', None)
+            if control is not None and not control.admit_cutout():
+                self.text(503, 'cutout capacity is saturated')
+                return
+            wrapped = self.connection
+            if isinstance(wrapped, PreloadedSocket):
+                wrapped._is_cutout_delivery = True
+                # Guard engaged now: the slot is reserved immediately.  When in
+                # normal mode the worker registers the streaming connection so
+                # a later switch to guard can still count it.
+                wrapped._holds_cutout_slot = bool(
+                    control is not None and control.guard)
             # Acquire one immutable view for the whole delivery.  The pack
             # stays reachable even if an activation swaps the publication
             # while the response body is still being streamed.
@@ -1565,9 +2303,40 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class IntakeHTTPServer(HTTPServer):
+    """HTTP server whose connections are fronted by one intake thread.
+
+    Accepted sockets are handed to the selector-based IntakeManager instead of
+    spawning a thread per connection, so slow request bodies cannot grow the
+    process's thread count.  A bounded worker pool services framed requests.
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, handler_cls, intake_control):
+        super().__init__(address, handler_cls)
+        self.intake_control = intake_control
+        self.intake = IntakeManager(self)
+        self.intake.start()
+
+    def process_request(self, request, client_address):
+        # The intake thread takes ownership of the socket; no worker thread is
+        # consumed until a complete request has been framed.
+        self.intake.register(request, client_address)
+
+    def server_close(self):
+        try:
+            intake = getattr(self, 'intake', None)
+            if intake is not None:
+                intake.shutdown()
+        finally:
+            super().server_close()
+
+
 def server(root, version, port=0, before_tile=None, before_read=None,
            patch_dir=None, archive_dir=None, before_seal=None,
-           required_tiles=None):
+           required_tiles=None, intake_control=False):
     if root is not None and not isinstance(root, Path):
         root = Path(root)
     if version is None:
@@ -1583,7 +2352,11 @@ def server(root, version, port=0, before_tile=None, before_read=None,
         origin = Origin(root, version, before_read=before_read)
         archive = (ArchiveStore(archive_dir, before_seal=before_seal)
                    if archive_dir is not None else None)
-    http = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    control = IntakeControl()
+    http = IntakeHTTPServer(('127.0.0.1', port), Handler, control)
+    # The /intake route exists only when the operator explicitly enables it;
+    # the selector/worker front-end always protects against thread growth.
+    http.intake_enabled = intake_control
     http.origin = origin
     http.before_tile = before_tile or (lambda *_: None)
     http.patch = PatchStore(patch_dir, origin) if patch_dir is not None else None
@@ -1600,6 +2373,8 @@ def main():
                         help='directory holding persistent revision state')
     parser.add_argument('--archive-dir', type=Path, default=None,
                         help='directory holding sealed view archives')
+    parser.add_argument('--intake-control', action='store_true',
+                        help='enable the POST /intake guard/normal control')
     parser.add_argument('--required-tiles', default=None,
                         help='comma-separated x/y coordinates for recovery '
                              'takeover (implies version None)')
@@ -1607,13 +2382,15 @@ def main():
     if args.required_tiles is not None:
         required = [item for item in args.required_tiles.split(',') if item]
         http = server(args.root, None, args.port,
-                      archive_dir=args.archive_dir, required_tiles=required)
+                      archive_dir=args.archive_dir, required_tiles=required,
+                      intake_control=args.intake_control)
     else:
         if not args.version:
             parser.error('INITIAL_VERSION is required unless '
                          '--required-tiles is given')
         http = server(args.root, args.version, args.port,
-                      patch_dir=args.patch_dir, archive_dir=args.archive_dir)
+                      patch_dir=args.patch_dir, archive_dir=args.archive_dir,
+                      intake_control=args.intake_control)
     with http:
         print(f'Listening at 127.0.0.1:{http.server_port}', flush=True)
         http.serve_forever()
